@@ -1,0 +1,95 @@
+{{- $gw := .Values.gateway -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  labels:
+    app: gateway
+    {{- include "inference.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $gw.replicas }}
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app: gateway }
+  template:
+    metadata:
+      labels: { app: gateway }
+      annotations:
+        release/config-hash: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: gateway
+      imagePullSecrets:
+        - name: {{ .Values.secrets.pullSecretName }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app: gateway } }
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: gateway
+          image: {{ include "inference.image" (dict "registry" .Values.registry "image" $gw.image) }}
+          args: ["--config=/etc/gateway/config.yaml"]   # ASSUMPTION
+          ports:
+            - { name: http, containerPort: {{ $gw.port }} }
+            - { name: metrics, containerPort: 9090 }
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: redis-auth, key: password } }
+          readinessProbe:
+            httpGet: { path: /health/ready, port: http }   # ASSUMPTION
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }    # ASSUMPTION
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/gateway, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: gateway-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  labels: {{- include "inference.labels" . | nindent 4 }}
+spec:
+  selector: { app: gateway }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway-endpoints-reader
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway-endpoints-reader
+subjects:
+  - kind: ServiceAccount
+    name: gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway-endpoints-reader

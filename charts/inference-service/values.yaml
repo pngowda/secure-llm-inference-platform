@@ -1,0 +1,75 @@
+# Defaults. Environment-specific values live in gitops/environments/<env>/values.yaml.
+# Release identity (image digest, model version, checksum digest) is set per environment by CI.
+
+release:
+  id: ""                          # e.g. 2026.12.05-1 (= env repo git tag)
+
+registry: registry.example.com       # offline overlay overrides this
+s3Endpoint: https://s3.example.com
+
+modelServer:
+  replicas: 2                     # 2 x 10 slots = 20 >= peak 16; 3rd GPU kept spare
+  image:
+    repository: ai/model-server
+    digest: ""                    # REQUIRED: sha256:...  (template fails if empty)
+  fetcherImage:
+    repository: ai/model-fetcher
+    digest: ""                    # REQUIRED
+  model:
+    name: llm-x
+    version: ""                   # REQUIRED: fixed model version
+    sumsDigest: ""                # REQUIRED: sha256 of signed SHA256SUMS
+  maxConcurrent: 10               # measured limit per replica (backstop)
+  terminationGracePeriodSeconds: 90
+  progressDeadlineSeconds: 1200
+  nodeUnreachableTolerationSeconds: 30
+  cacheHostPath: /var/lib/model-cache
+  resources:
+    cpu: "8"
+    memory: 64Gi
+  port: 8443
+  metricsPort: 9090
+  # ASSUMPTION: application endpoints
+  paths:
+    ready: /health/ready
+    live: /health/live
+    drain: /admin/drain
+
+gateway:
+  replicas: 3
+  image:
+    repository: ai/gateway
+    digest: ""                    # REQUIRED
+  port: 8080
+  oidc:
+    issuer: https://idp.example.com/realms/example
+    audience: inference-api
+    teamClaim: groups
+  admission:
+    teams: [team-a, team-b]
+    slotsPerReplica: 10
+    queueMaxPerTeam: 10
+    queueMaxWaitSeconds: 30
+    leaseTtlSeconds: 90
+    leaseRenewSeconds: 15
+    retriesBeforeFirstByte: 1
+
+redis:
+  host: redis-sentinel.inference.svc
+  port: 6379
+
+network:
+  s3Cidr: 10.20.30.0/28           # ASSUMPTION
+  idpCidr: 10.20.40.10/32         # ASSUMPTION
+
+secrets:
+  storeName: example-secret-store
+  s3ReadOnlyPath: inference/s3-models-ro
+  redisAuthPath: inference/redis-auth
+  pullSecretName: registry-pull
+
+smokeTest:
+  enabled: true
+  image:
+    repository: ai/smoke-test
+    digest: ""

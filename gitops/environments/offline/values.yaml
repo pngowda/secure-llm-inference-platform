@@ -1,0 +1,11 @@
+# Offline installation: same release, only internal hostnames/ranges differ.
+registry: registry.offline.example.com
+s3Endpoint: https://s3.offline.example.com
+
+gateway:
+  oidc:
+    issuer: https://idp.offline.example.com/realms/example
+
+network:
+  s3Cidr: 10.50.30.0/28     # ASSUMPTION
+  idpCidr: 10.50.40.10/32   # ASSUMPTION

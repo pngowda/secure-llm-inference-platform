@@ -1,0 +1,11 @@
+# Production environment settings (not release-specific).
+registry: registry.example.com
+s3Endpoint: https://s3.example.com
+
+gateway:
+  oidc:
+    issuer: https://idp.example.com/realms/example
+
+network:
+  s3Cidr: 10.20.30.0/28     # ASSUMPTION
+  idpCidr: 10.20.40.10/32   # ASSUMPTION

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Architecture - simplified</title>
+  <style>body { font-family: sans-serif; margin: 2rem; }</style>
+</head>
+<body>
+  <h2>AI Inference Service - Architecture</h2>
+  <pre class="mermaid">
+flowchart LR
+  APP["Team A / Team B apps"]
+  IDP["Identity provider"]
+
+  subgraph CLUSTER["On-prem cluster - no internet access"]
+    ING["Ingress - HTTPS"]
+    GW["Gateway x3<br/>check token, team limits, queue"]
+    RED[("Redis<br/>shared slot counter")]
+    M1["Model server 1<br/>GPU, 10 slots"]
+    M2["Model server 2<br/>GPU, 10 slots"]
+    M3["Spare GPU<br/>updates / failover"]
+  end
+
+  S3[("Internal S3<br/>model files")]
+  REG[("Registry<br/>images")]
+  GIT[("GitLab + Argo CD<br/>release cards")]
+
+  APP -->|"1. request + token"| ING
+  ING --> GW
+  GW -.->|"2. verify token"| IDP
+  GW <-->|"3. admit / wait / reject"| RED
+  GW -->|"4. mTLS, streaming"| M1
+  GW -->|"4. mTLS, streaming"| M2
+  S3 -.->|"model, verified"| M1
+  S3 -.-> M2
+  S3 -.-> M3
+  REG -.->|"signed image"| M1
+  GIT -.->|"deploys"| GW
+  </pre>
+  <p>Solid arrows = request path (numbered). Dotted arrows = setup and deployment.</p>
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true });
+  </script>
+</body>
+</html>

@@ -1,0 +1,58 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: model-server }
+spec:
+  podSelector: { matchLabels: { app: model-server } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [ { podSelector: { matchLabels: { app: gateway } } } ]
+      ports: [ { port: {{ .Values.modelServer.port }} } ]
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } } } ]
+      ports: [ { port: {{ .Values.modelServer.metricsPort }} } ]
+  egress:
+    - to: [ { ipBlock: { cidr: {{ .Values.network.s3Cidr }} } } ]
+      ports: [ { port: 443 } ]
+    - to: [ { namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } } ]
+      ports: [ { port: 53, protocol: UDP }, { port: 53, protocol: TCP } ]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: gateway }
+spec:
+  podSelector: { matchLabels: { app: gateway } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [ { namespaceSelector: { matchLabels: { network.openshift.io/policy-group: ingress } } } ]
+      ports: [ { port: {{ .Values.gateway.port }} } ]
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } } } ]
+      ports: [ { port: 9090 } ]
+  egress:
+    - to: [ { podSelector: { matchLabels: { app: model-server } } } ]
+      ports: [ { port: {{ .Values.modelServer.port }} } ]
+    - to: [ { podSelector: { matchLabels: { app: redis } } } ]
+      ports: [ { port: 6379 }, { port: 26379 } ]
+    - to: [ { ipBlock: { cidr: {{ .Values.network.idpCidr }} } } ]
+      ports: [ { port: 443 } ]
+    - to: [ { namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } } ]
+      ports: [ { port: 53, protocol: UDP }, { port: 53, protocol: TCP } ]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: smoke-test }
+spec:
+  podSelector: { matchLabels: { app: smoke-test } }
+  policyTypes: [Egress]
+  egress:
+    - to: [ { podSelector: { matchLabels: { app: gateway } } } ]
+      ports: [ { port: {{ .Values.gateway.port }} } ]
+    - to: [ { ipBlock: { cidr: {{ .Values.network.idpCidr }} } } ]
+      ports: [ { port: 443 } ]
+    - to: [ { namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } } ]
+      ports: [ { port: 53, protocol: UDP }, { port: 53, protocol: TCP } ]

@@ -1,0 +1,35 @@
+# env repo: releases/prod.yaml — the single source of truth for one release.
+# Written by CI in a Merge Request; merge (with approvals) = release. Git tag = release ID.
+release: "2026.12.05-1"
+previous: "2026.11.20-2"                      # rollback target (git revert restores it)
+image:
+  repository: registry.example.com/ai/model-server
+  digest: "sha256:4f1c...e9a2"                # human-readable tag v2.4.1, never used for deploy
+  signature: cosign, key=release-2026
+  sbom: s3://releases/model-server/v2.4.1/sbom.spdx.json
+model:
+  name: llm-x
+  version: "3.2.0"
+  uri: s3://models/llm-x/3.2.0/
+  sha256sums_digest: "sha256:9b07...11cd"
+  size_bytes: 32212254720
+config:
+  chart: inference-service 1.8.0
+  values_hash: "sha256:c3d8...7f40"
+  gateway:
+    image_digest: "sha256:a11e...42f0"
+    admission:
+      slots_per_replica: 10
+      teams: [team-a, team-b]
+      entitlement: "floor(capacity / 2)"
+      queue_max_per_team: 10
+      queue_max_wait_seconds: 30
+      lease_ttl_seconds: 90
+      lease_renew_seconds: 15
+      retry_before_first_byte: 1
+compatibility:
+  image_digest: "sha256:4f1c...e9a2"
+  model_version: "3.2.0"
+  result: pass
+  pipeline: "https://gitlab.example.com/ai/model-server/-/pipelines/1234"
+approvals: [platform-team, service-owner]

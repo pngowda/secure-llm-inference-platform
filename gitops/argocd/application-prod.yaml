@@ -1,0 +1,29 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: inference-prod
+  namespace: argocd
+spec:
+  project: inference
+  source:
+    repoURL: https://gitlab.example.com/ai/inference-service.git
+    targetRevision: main                # protected branch; merge = release
+    path: charts/inference-service
+    helm:
+      valueFiles:
+        - ../../gitops/environments/prod/values.yaml
+        - ../../gitops/environments/prod/release.yaml   # written by CI: digests + model version
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: inference
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true                    # manual kubectl changes are reverted to Git
+    syncOptions:
+      - CreateNamespace=false
+      - ApplyOutOfSyncOnly=true
+    retry:
+      limit: 3
+      backoff: { duration: 30s, factor: 2, maxDuration: 5m }
+  revisionHistoryLimit: 10

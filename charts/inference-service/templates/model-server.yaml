@@ -1,0 +1,175 @@
+{{- $ms := .Values.modelServer -}}
+{{- $modelVersion := required "modelServer.model.version is required" $ms.model.version -}}
+{{- $sumsDigest := required "modelServer.model.sumsDigest is required" $ms.model.sumsDigest -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-server
+  labels:
+    app: model-server
+    {{- include "inference.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $ms.replicas }}
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: {{ $ms.progressDeadlineSeconds }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1          # uses the spare GPU
+      maxUnavailable: 0    # never below 2 ready replicas
+  selector:
+    matchLabels:
+      app: model-server
+  template:
+    metadata:
+      labels:
+        app: model-server
+        model-version: {{ $modelVersion | quote }}
+      annotations:
+        release/id: {{ .Values.release.id | quote }}
+        release/image-digest: {{ $ms.image.digest | quote }}
+        release/model: "{{ $ms.model.name }}/{{ $modelVersion }}"
+        release/model-sums-digest: {{ $sumsDigest | quote }}
+        release/config-hash: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: model-server
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: {{ .Values.secrets.pullSecretName }}
+      nodeSelector:
+        node-role.kubernetes.io/gpu: ""
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: {{ $ms.nodeUnreachableTolerationSeconds }}
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: {{ $ms.nodeUnreachableTolerationSeconds }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: model-server
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: {{ $ms.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: fetch-model
+          image: {{ include "inference.image" (dict "registry" .Values.registry "image" $ms.fetcherImage) }}
+          command: ["/scripts/fetch-model.sh"]   # see ci/scripts/fetch-model.sh (baked into fetcher image)
+          env:
+            - { name: MODEL_NAME, value: {{ $ms.model.name | quote }} }
+            - { name: MODEL_VERSION, value: {{ $modelVersion | quote }} }
+            - { name: MODEL_SUMS_DIGEST, value: {{ $sumsDigest | quote }} }
+            - { name: S3_ENDPOINT, value: {{ .Values.s3Endpoint | quote }} }
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom: { secretKeyRef: { name: model-s3-readonly, key: access_key_id } }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: model-s3-readonly, key: secret_access_key } }
+          securityContext: &restricted
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: "2", memory: 2Gi }
+            limits: { memory: 4Gi }
+          volumeMounts:
+            - { name: model-cache, mountPath: /cache }
+            - { name: release-key, mountPath: /keys, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      containers:
+        - name: model-server
+          image: {{ include "inference.image" (dict "registry" .Values.registry "image" $ms.image) }}
+          args:   # ASSUMPTION: application CLI
+            - --model-dir=/models/{{ $ms.model.name }}/{{ $modelVersion }}
+            - --port={{ $ms.port }}
+            - --max-concurrent={{ $ms.maxConcurrent }}
+          ports:
+            - { name: https, containerPort: {{ $ms.port }} }
+            - { name: metrics, containerPort: {{ $ms.metricsPort }} }
+          envFrom:
+            - configMapRef: { name: model-server-config }
+          resources:
+            requests:
+              nvidia.com/gpu: 1
+              cpu: {{ $ms.resources.cpu | quote }}
+              memory: {{ $ms.resources.memory }}
+            limits:
+              nvidia.com/gpu: 1
+              memory: {{ $ms.resources.memory }}
+          startupProbe:
+            httpGet: { path: {{ $ms.paths.ready }}, port: https, scheme: HTTPS }
+            periodSeconds: 10
+            failureThreshold: 90      # 15 min for model init
+          readinessProbe:
+            httpGet: { path: {{ $ms.paths.ready }}, port: https, scheme: HTTPS }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: {{ $ms.paths.live }}, port: https, scheme: HTTPS }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "curl -sk -X POST https://localhost:{{ $ms.port }}{{ $ms.paths.drain }}?wait=75s || true"]
+          securityContext: *restricted
+          volumeMounts:
+            - { name: model-cache, mountPath: /models, readOnly: true }
+            - { name: tls, mountPath: /etc/tls, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: model-cache
+          hostPath: { path: {{ $ms.cacheHostPath }}, type: DirectoryOrCreate }
+        - name: release-key
+          configMap: { name: release-signing-pubkey }
+        - name: tls
+          secret: { secretName: model-server-mtls }
+        - name: tmp
+          emptyDir: { sizeLimit: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-server
+  labels: {{- include "inference.labels" . | nindent 4 }}
+spec:
+  clusterIP: None            # headless: gateways pick the replica themselves
+  selector: { app: model-server }
+  ports:
+    - { name: https, port: {{ $ms.port }}, targetPort: https }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: model-server
+automountServiceAccountToken: false
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: model-server
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: model-server }
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: gpu-quota
+spec:
+  hard:
+    requests.nvidia.com/gpu: "3"

@@ -1,0 +1,25 @@
+# RELEASE MANIFEST - written by CI (job: propose-release), merged via approved MR.
+# This file + the chart version = the exact release. Git tag on merge = release.id.
+release:
+  id: "2026.12.05-1"
+
+modelServer:
+  image:
+    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"   # placeholder
+  fetcherImage:
+    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000002"   # placeholder
+  model:
+    name: llm-x
+    version: "3.2.0"
+    sumsDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000003" # placeholder
+
+gateway:
+  image:
+    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000004"   # placeholder
+
+smokeTest:
+  image:
+    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000005"   # placeholder
+
+# Evidence (informational, checked by CI before merge)
+# compat: image 0001 x model 3.2.0 -> pass, pipeline #1234

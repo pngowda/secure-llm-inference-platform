@@ -1,0 +1,16 @@
+# Build / CI outputs
+rendered.yaml
+bundle/
+sbom-*.spdx.json
+compat-report.json
+*.env
+digest.txt
+
+# Personal / non-template files (remove a line if you do want it in the repo)
+*.pdf
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

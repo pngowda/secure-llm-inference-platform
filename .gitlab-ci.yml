@@ -1,0 +1,207 @@
+# Template pipeline - not executed or tested. Tool images are internal mirrors (offline-capable).
+# CI proves -> humans approve (MR) -> Argo CD applies. CI has NO production cluster credentials.
+
+stages:
+  - validate
+  - build
+  - verify
+  - compat
+  - propose
+
+variables:
+  REGISTRY: registry.example.com
+  IMAGE_MODEL_SERVER: $REGISTRY/ai/model-server
+  IMAGE_FETCHER: $REGISTRY/ai/model-fetcher
+  IMAGE_GATEWAY: $REGISTRY/ai/gateway
+  CHART_DIR: charts/inference-service
+  MODEL_NAME: llm-x
+  MODEL_VERSION: "3.2.0"           # bump to release a new model
+
+default:
+  tags: [linux]
+
+# ---------------------------------------------------------------- validate
+lint-chart:
+  stage: validate
+  image: $REGISTRY/tools/helm:3.16
+  script:
+    - helm lint $CHART_DIR -f gitops/environments/prod/values.yaml -f gitops/environments/prod/release.yaml
+    - helm template inference $CHART_DIR -n inference
+        -f gitops/environments/prod/values.yaml -f gitops/environments/prod/release.yaml > rendered.yaml
+  artifacts:
+    paths: [rendered.yaml]
+    expire_in: 1 week
+
+schema-check:
+  stage: validate
+  image: $REGISTRY/tools/kubeconform:0.6
+  needs: [lint-chart]
+  script:
+    - kubeconform -strict -ignore-missing-schemas -summary rendered.yaml
+
+policy-check:
+  stage: validate
+  image: $REGISTRY/tools/alpine:3.20
+  needs: [lint-chart]
+  script:
+    - sh ci/scripts/check-config-policy.sh rendered.yaml
+
+secret-scan:
+  stage: validate
+  image: $REGISTRY/tools/gitleaks:8
+  script:
+    - gitleaks detect --source . --no-banner
+
+# ---------------------------------------------------------------- build
+.build-image:
+  stage: build
+  image: $REGISTRY/tools/buildah:1.37
+  script:
+    - buildah bud -t $IMAGE:$CI_COMMIT_SHORT_SHA -f $DOCKERFILE .
+    - buildah push --digestfile digest.txt $IMAGE:$CI_COMMIT_SHORT_SHA
+    - echo "DIGEST_${NAME}=$(cat digest.txt)" > digest-$NAME.env
+  artifacts:
+    reports:
+      dotenv: digest-$NAME.env
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+build-model-server:
+  extends: .build-image
+  variables: { IMAGE: $IMAGE_MODEL_SERVER, DOCKERFILE: images/model-server/Containerfile, NAME: MODEL_SERVER }
+
+build-fetcher:
+  extends: .build-image
+  variables: { IMAGE: $IMAGE_FETCHER, DOCKERFILE: images/model-fetcher/Containerfile, NAME: FETCHER }
+
+build-gateway:
+  extends: .build-image
+  variables: { IMAGE: $IMAGE_GATEWAY, DOCKERFILE: images/gateway/Containerfile, NAME: GATEWAY }
+
+# ---------------------------------------------------------------- verify (scan, SBOM, sign)
+.verify-image:
+  stage: verify
+  image: $REGISTRY/tools/supply-chain:1.0     # contains trivy, syft, cosign
+  script:
+    - REF="$IMAGE@$DIGEST"
+    - trivy image --exit-code 1 --severity CRITICAL --ignore-unfixed "$REF"
+    - syft "$REF" -o spdx-json > sbom-$NAME.spdx.json
+    - cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$REF"          # key from protected CI variable
+    - cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type spdxjson --predicate sbom-$NAME.spdx.json "$REF"
+  artifacts:
+    paths: [sbom-*.spdx.json]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+verify-model-server:
+  extends: .verify-image
+  needs: [build-model-server]
+  variables: { IMAGE: $IMAGE_MODEL_SERVER, NAME: model-server }
+  before_script: [ 'export DIGEST=$DIGEST_MODEL_SERVER' ]
+
+verify-fetcher:
+  extends: .verify-image
+  needs: [build-fetcher]
+  variables: { IMAGE: $IMAGE_FETCHER, NAME: fetcher }
+  before_script: [ 'export DIGEST=$DIGEST_FETCHER' ]
+
+verify-gateway:
+  extends: .verify-image
+  needs: [build-gateway]
+  variables: { IMAGE: $IMAGE_GATEWAY, NAME: gateway }
+  before_script: [ 'export DIGEST=$DIGEST_GATEWAY' ]
+
+verify-model-artifact:
+  stage: verify
+  image: $REGISTRY/tools/supply-chain:1.0
+  script:
+    - s5cmd --endpoint-url "$S3_ENDPOINT" cp "s3://models/$MODEL_NAME/$MODEL_VERSION/SHA256SUMS*" .
+    - cosign verify-blob --key cosign.pub --signature SHA256SUMS.sig SHA256SUMS
+    - echo "MODEL_SUMS_DIGEST=sha256:$(sha256sum SHA256SUMS | cut -d' ' -f1)" > model.env
+  artifacts:
+    reports:
+      dotenv: model.env
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ---------------------------------------------------------------- compat (GPU runner)
+compat-test:
+  stage: compat
+  tags: [gpu]                                  # dedicated GPU runner / test namespace
+  image: $IMAGE_MODEL_SERVER@$DIGEST_MODEL_SERVER
+  needs: [verify-model-server, verify-model-artifact, build-model-server]
+  timeout: 45m
+  script:
+    # ASSUMPTION: test harness shipped in the repo; synthetic prompts only, no real data
+    - MODEL_SUMS_DIGEST=$MODEL_SUMS_DIGEST sh ci/scripts/fetch-model.sh
+    - python -m compat_tests
+        --model-dir /cache/$MODEL_NAME/$MODEL_VERSION
+        --golden tests/golden/
+        --concurrency 10
+        --report compat-report.json
+  artifacts:
+    paths: [compat-report.json]
+    when: always
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ---------------------------------------------------------------- propose release (MR, not deploy)
+propose-release:
+  stage: propose
+  image: $REGISTRY/tools/release-bot:1.0       # contains yq, git, glab
+  needs:
+    - compat-test
+    - verify-model-artifact
+    - build-model-server
+    - build-fetcher
+    - build-gateway
+    - verify-fetcher
+    - verify-gateway
+  script:
+    - RELEASE_ID="$(date -u +%Y.%m.%d)-$CI_PIPELINE_IID"
+    - git checkout -b "release/$RELEASE_ID"
+    - yq -i "
+        .release.id = \"$RELEASE_ID\" |
+        .modelServer.image.digest = \"$DIGEST_MODEL_SERVER\" |
+        .modelServer.fetcherImage.digest = \"$DIGEST_FETCHER\" |
+        .modelServer.model.version = \"$MODEL_VERSION\" |
+        .modelServer.model.sumsDigest = \"$MODEL_SUMS_DIGEST\" |
+        .gateway.image.digest = \"$DIGEST_GATEWAY\"
+      " gitops/environments/prod/release.yaml
+    - git commit -am "chore: release $RELEASE_ID (compat pipeline $CI_PIPELINE_ID)"
+    - git push origin "release/$RELEASE_ID"      # project access token with write to branches only
+    - glab mr create --target-branch main --source-branch "release/$RELEASE_ID"
+        --title "Release $RELEASE_ID" --description "Compat report: $CI_JOB_URL/artifacts" --label release
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_MESSAGE !~ /^chore: release/
+
+# Merge of the release MR requires approvals (platform-team + service-owner, set in GitLab
+# protected-branch / approval rules). Argo CD then syncs main. Tagging happens on merge:
+tag-release:
+  stage: propose
+  image: $REGISTRY/tools/release-bot:1.0
+  script:
+    - RELEASE_ID=$(yq '.release.id' gitops/environments/prod/release.yaml)
+    - git tag "$RELEASE_ID" && git push origin "$RELEASE_ID"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_MESSAGE =~ /^chore: release/
+
+# Offline bundle (manual): exports the exact release for transfer.
+offline-bundle:
+  stage: propose
+  image: $REGISTRY/tools/supply-chain:1.0
+  when: manual
+  script:
+    - RELEASE_ID=$(yq '.release.id' gitops/environments/prod/release.yaml)
+    - mkdir -p bundle/images bundle/model
+    - for ref in $(helm template x $CHART_DIR -f gitops/environments/prod/values.yaml -f gitops/environments/prod/release.yaml | grep -oE 'registry.example.com/[^ "]+@sha256:[a-f0-9]+' | sort -u); do
+        skopeo copy "docker://$ref" "oci-archive:bundle/images/$(echo $ref | tr '/:@' '___').tar";
+      done
+    - s5cmd --endpoint-url "$S3_ENDPOINT" cp "s3://models/$MODEL_NAME/$MODEL_VERSION/*" bundle/model/
+    - git bundle create bundle/repo.bundle "$RELEASE_ID"
+    - cp cosign.pub bundle/
+    - (cd bundle && find . -type f ! -name BUNDLE_SHA256SUMS -exec sha256sum {} + > BUNDLE_SHA256SUMS)
+    - cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY --output-signature bundle/BUNDLE_SHA256SUMS.sig bundle/BUNDLE_SHA256SUMS
+  rules:
+    - if: $CI_COMMIT_TAG

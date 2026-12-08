@@ -1,0 +1,29 @@
+# Restricts what Argo CD may deploy for this service: only from the env repo, only into "inference".
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: inference
+  namespace: argocd
+spec:
+  description: AI inference service
+  sourceRepos:
+    - https://gitlab.example.com/ai/inference-service.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: inference
+  clusterResourceWhitelist: []          # no cluster-scoped resources from this project
+  roles:
+    - name: read-only
+      policies:
+        - p, proj:inference:read-only, applications, get, inference/*, allow
+      groups: [team-a, team-b]
+    - name: operators
+      policies:
+        - p, proj:inference:operators, applications, *, inference/*, allow
+      groups: [platform-team]
+  syncWindows:                          # optional: no automatic syncs during peak hours
+    - kind: deny
+      schedule: "0 9 * * 1-5"
+      duration: 8h
+      applications: ["inference-prod"]
+      manualSync: true

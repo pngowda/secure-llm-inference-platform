@@ -1,0 +1,21 @@
+# Applied in the offline installation's own Argo CD. Repo is the imported git bundle on the local GitLab.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: inference-offline
+  namespace: argocd
+spec:
+  project: inference
+  source:
+    repoURL: https://gitlab.offline.example.com/ai/inference-service.git
+    targetRevision: "2026.12.05-1"      # pinned release tag from the transferred bundle
+    path: charts/inference-service
+    helm:
+      valueFiles:
+        - ../../gitops/environments/prod/release.yaml     # same release identity as prod
+        - ../../gitops/environments/offline/values.yaml   # only hostnames differ
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: inference
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }

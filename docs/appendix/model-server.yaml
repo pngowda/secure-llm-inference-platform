@@ -1,0 +1,222 @@
+# Model-server workload (rendered Helm output, selected sections).
+# ASSUMPTION markers flag application-specific commands/endpoints.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-server
+  namespace: inference
+  labels:
+    app: model-server
+    release: "2026.12.05-1"                 # release ID = env-repo git tag
+spec:
+  replicas: 2                               # 2 x 10 = 20 slots >= peak 16; 3rd GPU = spare
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: 1200             # cold start ~10 min + margin -> halt, never degrade
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1                           # uses the spare GPU
+      maxUnavailable: 0                     # never fewer than 2 ready replicas
+  selector:
+    matchLabels:
+      app: model-server
+  template:
+    metadata:
+      labels:
+        app: model-server
+        model-version: "3.2.0"
+      annotations:
+        release/image-digest: "sha256:4f1c...e9a2"
+        release/model: "llm-x/3.2.0"
+        release/model-sums-digest: "sha256:9b07...11cd"
+        release/config-hash: "sha256:c3d8...7f40"   # checksum of the rendered ConfigMap -> rolls on change
+    spec:
+      serviceAccountName: model-server
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: registry-pull
+      priorityClassName: inference-critical
+      nodeSelector:
+        node-role.kubernetes.io/gpu: ""
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/unreachable       # reschedule to spare after 30 s, not 300 s
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
+      affinity:
+        podAntiAffinity:                    # exactly one model server per GPU node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: model-server
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 90     # 60 s max request + drain margin
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+
+      initContainers:
+        # Download (if not cached) and ALWAYS verify integrity before the server starts.
+        - name: fetch-model
+          image: registry.example.com/ai/model-fetcher@sha256:77ab...0c13   # contains s5cmd + cosign + sha256sum
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              DEST=/cache/${MODEL_NAME}/${MODEL_VERSION}
+              SRC=s3://models/${MODEL_NAME}/${MODEL_VERSION}
+              mkdir -p "$DEST"
+              # 1. checksum list must be signed by the release key and match the pinned digest
+              s5cmd --endpoint-url "$S3_ENDPOINT" cp "$SRC/SHA256SUMS" "$SRC/SHA256SUMS.sig" /tmp/
+              cosign verify-blob --key /keys/release.pub --signature /tmp/SHA256SUMS.sig /tmp/SHA256SUMS
+              echo "${MODEL_SUMS_DIGEST#sha256:}  /tmp/SHA256SUMS" | sha256sum -c -
+              # 2. download missing/partial files (resumable; cache survives pod restarts)
+              s5cmd --endpoint-url "$S3_ENDPOINT" sync "$SRC/*" "$DEST/"
+              # 3. verify every file; on mismatch delete and fail -> pod never becomes ready
+              cd "$DEST" && sha256sum -c /tmp/SHA256SUMS || { rm -rf "$DEST"; exit 1; }
+              # 4. keep current + previous version only (fast rollback)
+              ls -1t /cache/${MODEL_NAME} | tail -n +3 | xargs -r -I{} rm -rf /cache/${MODEL_NAME}/{}
+          env:
+            - name: MODEL_NAME
+              value: llm-x
+            - name: MODEL_VERSION
+              value: "3.2.0"                # fixed model version
+            - name: MODEL_SUMS_DIGEST
+              value: "sha256:9b07...11cd"   # pinned digest of SHA256SUMS
+            - name: S3_ENDPOINT
+              value: https://s3.example.com
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: model-s3-readonly, key: access_key_id }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: model-s3-readonly, key: secret_access_key }
+          securityContext:
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: "2", memory: 2Gi }
+            limits:   { memory: 4Gi }
+          volumeMounts:
+            - { name: model-cache, mountPath: /cache }
+            - { name: release-key, mountPath: /keys, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+
+      containers:
+        - name: model-server
+          image: registry.example.com/ai/model-server@sha256:4f1c...e9a2   # fixed image by digest (v2.4.1)
+          args: ["--model-dir=/models/llm-x/3.2.0", "--port=8443", "--max-concurrent=10"]  # ASSUMPTION
+          ports:
+            - { name: https, containerPort: 8443 }
+            - { name: metrics, containerPort: 9090 }
+          env:
+            - name: MAX_CONCURRENT          # hard backstop: 503 before headers when exceeded
+              value: "10"
+            - name: HF_HUB_OFFLINE          # never reach the internet at runtime
+              value: "1"
+            - name: LOG_REQUEST_BODIES      # validated by CI policy: must be "false"
+              value: "false"
+          envFrom:
+            - configMapRef: { name: model-server-config }
+          resources:
+            requests:
+              nvidia.com/gpu: 1             # whole GPU; request == limit (extended resource)
+              cpu: "8"
+              memory: 64Gi
+            limits:
+              nvidia.com/gpu: 1
+              memory: 64Gi
+          startupProbe:                     # protects 5 min model init from liveness kills
+            httpGet: { path: /health/ready, port: https, scheme: HTTPS }   # ASSUMPTION
+            periodSeconds: 10
+            failureThreshold: 90            # 15 min budget
+          readinessProbe:                   # true only when model loaded AND not draining
+            httpGet: { path: /health/ready, port: https, scheme: HTTPS }   # ASSUMPTION
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:                    # process responsive; independent of load
+            httpGet: { path: /health/live, port: https, scheme: HTTPS }    # ASSUMPTION
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            preStop:                        # stop admitting, wait for in-flight streams (<=75 s)
+              exec:
+                command: ["/bin/sh", "-c", "curl -sk -X POST https://localhost:8443/admin/drain?wait=75s || true"]  # ASSUMPTION
+          securityContext:
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: model-cache, mountPath: /models, readOnly: true }
+            - { name: tls, mountPath: /etc/tls, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+
+      volumes:
+        - name: model-cache                 # node-local, disposable, re-verified each start
+          hostPath:
+            path: /var/lib/model-cache
+            type: DirectoryOrCreate
+        - name: release-key
+          configMap: { name: release-signing-pubkey }
+        - name: tls
+          secret: { secretName: model-server-mtls }
+        - name: tmp
+          emptyDir: { sizeLimit: 1Gi }
+---
+# Planned node maintenance: allow evicting one at a time; the surge pod lands on the spare first
+# when the operator cordons + triggers a rollout restart. Unplanned failure is not affected by PDBs.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: model-server
+  namespace: inference
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: model-server }
+---
+# Keeps the spare GPU reserved for this service (no other workload in the namespace can take it).
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: gpu-quota
+  namespace: inference
+spec:
+  hard:
+    requests.nvidia.com/gpu: "3"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: model-server
+  namespace: inference
+automountServiceAccountToken: false
+---
+# Credentials are references only; values come from the secret store.
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: model-s3-readonly
+  namespace: inference
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { kind: ClusterSecretStore, name: example-secret-store }
+  target: { name: model-s3-readonly }
+  data:
+    - secretKey: access_key_id
+      remoteRef: { key: inference/s3-models-ro, property: access_key_id }
+    - secretKey: secret_access_key
+      remoteRef: { key: inference/s3-models-ro, property: secret_access_key }

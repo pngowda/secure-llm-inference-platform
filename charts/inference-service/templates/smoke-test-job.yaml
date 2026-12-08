@@ -1,0 +1,35 @@
+{{- if .Values.smokeTest.enabled }}
+# Argo CD PostSync hook: one authenticated synthetic request per team through the gateway,
+# and a check that running pods carry the expected release annotations.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: smoke-test
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: { app: smoke-test }
+    spec:
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: {{ .Values.secrets.pullSecretName }}
+      containers:
+        - name: smoke
+          image: {{ include "inference.image" (dict "registry" .Values.registry "image" .Values.smokeTest.image) }}
+          args:   # ASSUMPTION: smoke-test CLI; uses synthetic, non-sensitive prompts only
+            - --gateway=http://gateway.{{ .Release.Namespace }}.svc
+            - --teams={{ join "," .Values.gateway.admission.teams }}
+            - --expect-release={{ .Values.release.id }}
+          envFrom:
+            - secretRef: { name: smoke-test-clients }   # client credentials per team (ExternalSecret, not shown)
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+{{- end }}
